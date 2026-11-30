@@ -152,8 +152,10 @@ export function groupEntries(rows: NiboRow[]): NiboEntry[] {
         clusters.set(key, [...(clusters.get(key) ?? []), r]);
       }
       for (const c of clusters.values()) {
-        const parts = money2(c.reduce((s, r) => s + partValue(r, true), 0));
-        const single = c.length === 1 || Math.abs(Math.abs(parts) - c[0].settledValue) < 0.01;
+        // Comparação em centavos: o Nibo arredonda cada parte do rateio, então a soma pode diferir do valor pago
+        // em até 1 centavo por parte (ex.: 1.033,16 + 1.033,47 + 1.033,16 = 3.099,79 para um pagamento de 3.099,80)
+        const parts = Math.round(Math.abs(c.reduce((s, r) => s + partValue(r, true), 0)) * 100);
+        const single = c.length === 1 || Math.abs(parts - Math.round(c[0].settledValue * 100)) <= c.length;
         for (const r of single ? [c[0]] : c) payments.push({ date: r.paidAt ?? r.dueDate ?? null, account: r.account?.trim() || NO_ACCOUNT, value: r.settledValue });
       }
       payments.sort((a, b) => (a.date ?? '').localeCompare(b.date ?? ''));
