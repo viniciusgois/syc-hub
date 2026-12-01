@@ -7,6 +7,7 @@ import { splitLabel, splitTooltip } from '../../lib/splits';
 import { MoneyInput } from '../common/MoneyInput';
 import { SearchSelect } from '../common/SearchSelect';
 import { EntryDrawer, EntryDrawerMode } from './EntryDrawer';
+import { BulkActions } from './BulkActions';
 
 type SortKey = 'dueDate' | 'name' | 'description' | 'ref' | 'open';
 type StatusFilter = 'open' | 'settled' | 'lost' | 'all';
@@ -80,7 +81,7 @@ export const EntriesView: React.FC<{ config: EntryConfig; openScheduleOnMount?: 
       const res = await api.get<{ data: EntryRow[]; totals: typeof totals }>(`${base}?${params}`);
       setRows(res.data);
       setTotals(res.totals);
-      setSelected((sel) => Object.fromEntries(Object.entries(sel).filter(([id]) => res.data.some((r) => r.id === id && r.openAmount > 0))));
+      setSelected((sel) => Object.fromEntries(Object.entries(sel).filter(([id]) => res.data.some((r) => r.id === id))));
     } catch (err) {
       setLoadError(errorMessage(err));
     }
@@ -105,7 +106,8 @@ export const EntriesView: React.FC<{ config: EntryConfig; openScheduleOnMount?: 
   }, [rows, sort]);
 
   const toggleSort = (k: SortKey) => setSort((s) => ({ key: k, dir: s.key === k ? ((-s.dir) as 1 | -1) : 1 }));
-  const selectable = (r: EntryRow) => r.status === 'PENDING' && r.openAmount > 0;
+  // Qualquer lançamento pode ser selecionado (excluir/editar em lote); a baixa em lote só aparece na lista em aberto
+  const selectable = (_r: EntryRow) => true;
   const selectedIds = Object.keys(selected);
   const totalToSettle = Object.values(selected).reduce((s, v) => s + v.amount, 0);
 
@@ -495,6 +497,8 @@ export const EntriesView: React.FC<{ config: EntryConfig; openScheduleOnMount?: 
           )}
         </div>
       )}
+
+      <BulkActions direction={config.direction} ids={selectedIds} onClear={() => setSelected({})} onDone={load} bottomClass={isOpenList ? 'bottom-32' : 'bottom-6'} />
 
       <EntryDrawer
         config={config}

@@ -9,6 +9,7 @@ import { fieldClass } from '../common/Modal';
 import { SearchSelect } from '../common/SearchSelect';
 import { useCostCenters } from '../common/useCostCenters';
 import { EntryDrawer } from '../entries/EntryDrawer';
+import { BulkActions } from '../entries/BulkActions';
 import { RowsTable } from './RowsTable';
 import { ExportMenu } from './ExportMenu';
 import { Column, exportRows, exportRowsPdf } from './reportTable';
@@ -50,6 +51,7 @@ export const EntriesReportView: React.FC<{ config: EntriesReportConfig }> = ({ c
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [opened, setOpened] = useState<ReportRow['entry']>(null);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
   const requestRef = useRef(0);
   const settled = config.state === 'settled';
   const direction = config.type === 'receivable' ? 'RECEIVABLE' : 'PAYABLE';
@@ -63,7 +65,11 @@ export const EntriesReportView: React.FC<{ config: EntriesReportConfig }> = ({ c
     setError(null);
     try {
       const data = await api.get<{ rows: ReportRow[] }>(`/companies/${currentCompany.id}/reports/entries?${params}`);
-      if (ticket === requestRef.current) setRows(data.rows);
+      if (ticket === requestRef.current) {
+        setRows(data.rows);
+        // Mantém selecionados só os lançamentos que continuam na lista
+        setSelected((sel) => new Set(data.rows.flatMap((r) => (r.entry && sel.has(r.entry.id) ? [r.entry.id] : []))));
+      }
     } catch (err) {
       if (ticket === requestRef.current) {
         setError(errorMessage(err));
@@ -270,8 +276,18 @@ export const EntriesReportView: React.FC<{ config: EntriesReportConfig }> = ({ c
           onOpen={(r) => setOpened(r.entry)}
           defaultSort={settled ? 'paidAt' : 'dueDate'}
           emptyText={settled ? 'Nada realizado no período.' : 'Nenhuma conta em aberto no período.'}
+          selected={selected}
+          onSelect={(ids, on) =>
+            setSelected((sel) => {
+              const next = new Set(sel);
+              ids.forEach((id) => (on ? next.add(id) : next.delete(id)));
+              return next;
+            })
+          }
         />
       )}
+
+      <BulkActions direction={direction} ids={[...selected]} onClear={() => setSelected(new Set())} onDone={load} />
 
       {opened && (
         <EntryDrawer config={ENTRY_CONFIG[opened.direction]} mode="edit" entryId={opened.id} isOpen onClose={() => setOpened(null)} onChanged={load} />

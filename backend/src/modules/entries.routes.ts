@@ -81,6 +81,19 @@ const createSchema = z
         occurrences: z.number().int().min(2).max(360).nullish(), // null = sem data de término
         // Parcelamento: TOTAL = o valor é dividido entre as parcelas; EACH = cada parcela tem o valor informado
         amountMode: z.enum(['TOTAL', 'EACH']).default('TOTAL'),
+        // Parcelamento: parcelas revisadas na tela (valor, vencimento, competência, descrição e referência de cada uma)
+        installments: z
+          .array(
+            z.object({
+              amount: money.refine((v) => v > 0, 'Informe o valor da parcela'),
+              dueDate: isoDate,
+              issueDate: isoDate.optional(),
+              description: optionalText,
+              documentNumber: optionalText,
+            }),
+          )
+          .max(360)
+          .nullish(),
       })
       .nullish(),
     // "não agendado": já nasce baixado numa conta, ou conciliado com uma linha do extrato importado
@@ -93,6 +106,10 @@ const createSchema = z
     if (v.recurrence?.type === 'INSTALLMENT' && !v.recurrence.occurrences) {
       ctx.addIssue({ code: 'custom', message: 'Informe a quantidade de parcelas', path: ['recurrence', 'occurrences'] });
     }
+    const list = v.recurrence?.installments;
+    if (list && (v.recurrence?.type !== 'INSTALLMENT' || list.length !== v.recurrence.occurrences)) {
+      ctx.addIssue({ code: 'custom', message: 'A lista de parcelas não confere com a quantidade de parcelas', path: ['recurrence', 'installments'] });
+    }
   });
 
 /** Desconto e tarifas não podem levar o total abaixo de zero */
@@ -104,6 +121,25 @@ function assertNonNegativeTotal(v: { amount: Prisma.Decimal.Value; interestFine?
 }
 
 const updateSchema = z.object({ ...entryFields, isStarred: z.boolean() }).partial();
+
+/** Modificar em lote: só os campos informados mudam */
+const bulkUpdateSchema = z
+  .object({
+    ids: z.array(z.uuid()).min(1, 'Selecione ao menos um lançamento').max(500),
+    dueDate: isoDate.optional(),
+    issueDate: isoDate.optional(),
+    expectedDate: isoDate.optional(),
+    contactId: z.uuid().optional(),
+    description: z.string().trim().min(1).max(500).optional(),
+    documentNumber: z.string().trim().min(1).max(100).optional(),
+    // Troca a categoria "de" pela "para" (inclusive nas linhas do rateio)
+    category: z.object({ from: z.uuid(), to: z.uuid() }).optional(),
+    // Novo valor da categoria nos lançamentos que a têm (sem baixa)
+    categoryAmount: z.object({ categoryId: z.uuid(), amount: money.refine((v) => v > 0, 'Informe o valor') }).optional(),
+  })
+  .superRefine((v, ctx) => {
+    if (v.category && v.category.from === v.category.to) ctx.addIssue({ code: 'custom', message: 'Escolha categorias diferentes', path: ['category'] });
+  });
 
 const listQuery = z.object({
   status: z.enum(['open', 'settled', 'lost', 'all']).default('open'),
@@ -280,8 +316,14 @@ export function entriesRouter(direction: EntryDirection) {
     const result = await prisma.$transaction(async (db) => {
       // Recorrência / parcelamento
       if (body.recurrence) {
-        const { type, frequency, occurrences, amountMode } = body.recurrence;
-        const amounts = type === 'INSTALLMENT' && amountMode === 'TOTAL' ? splitInstallments(D(body.amount), occurrences!) : null;
+        const { type, frequency, occurrences, amountMode, installments } = body.recurrence;
+        const amounts = installments?.length
+          ? installments.map((p) => D(p.amount))
+          : type === 'INSTALLMENT' && amountMode === 'TOTAL'
+            ? splitInstallments(D(body.amount), occurrences!)
+            : null;
+        // Parcelamento: todas as parcelas são da competência do agendamento (só o vencimento muda); recorrência: cada mês na sua
+        const issueDate = body.issueDate ?? dueDate;
         const recurrence = await db.recurrence.create({
           data: {
             ...base,
@@ -296,11 +338,15 @@ export function entriesRouter(direction: EntryDirection) {
         });
         if (splits.length) await replaceSplits(db, companyId, { recurrenceId: recurrence.id }, scaleSplits(splits, recurrence.amount));
         const count = occurrences ?? 1; // sem fim: a extensão automática gera o restante
-        const rows = Array.from({ length: count }, (_, i) =>
-          occurrenceRow(recurrence, i + 1, occurrences ?? null, occurrenceDate(dueDate, frequency, i), amounts ? amounts[i] : D(body.amount), {
+        const rows = Array.from({ length: count }, (_, i) => {
+          const parcel = installments?.[i];
+          return occurrenceRow(recurrence, i + 1, occurrences ?? null, parcel?.dueDate ?? occurrenceDate(dueDate, frequency, i), amounts ? amounts[i] : D(body.amount), {
             notes: base.notes,
+            ...(type === 'INSTALLMENT' && { issueDate: parcel?.issueDate ?? issueDate }),
+            ...(parcel?.description && { description: parcel.description }),
+            ...(parcel && { documentNumber: parcel.documentNumber ?? null }),
             ...(i === 0 && {
-              issueDate: body.issueDate ?? dueDate,
+              issueDate: parcel?.issueDate ?? issueDate,
               expectedDate: body.expectedDate ?? null,
               interestFine: body.interestFine ?? 0,
               discount: body.discount ?? 0,
@@ -308,8 +354,8 @@ export function entriesRouter(direction: EntryDirection) {
               otherFees: body.otherFees ?? 0,
             }),
             ...(body.scheduledAtBank && { scheduledAtBank: true }),
-          }),
-        );
+          });
+        });
         await createOccurrences(db, direction, rows, splits);
         const first = await entries(db, direction).findFirstOrThrow({ where: { recurrenceId: recurrence.id }, orderBy: { installmentNumber: 'asc' } });
         return { entry: first, created: rows.length, recurrenceId: recurrence.id };
@@ -410,6 +456,165 @@ export function entriesRouter(direction: EntryDirection) {
     if (D(entry.settledAmount).gt(0)) throw new HttpError(409, 'Estorne as baixas antes de excluir este lançamento');
     await entries(prisma, direction).delete({ where: { id: entry.id } });
     res.status(204).end();
+  });
+
+  /**
+   * Excluir em lote. Lançamentos com baixa só com `includeSettled` (a tela pede uma segunda confirmação):
+   * as baixas são estornadas antes (baixa feita no sistema some da conta; linha do extrato volta para a Conciliação).
+   */
+  router.post('/bulk-delete', async (req, res) => {
+    const companyId = companyIdOf(req);
+    const { ids, includeSettled, check } = z
+      .object({ ids: z.array(z.uuid()).min(1).max(500), includeSettled: z.boolean().default(false), check: z.boolean().default(false) })
+      .parse(req.body);
+    const ref = (id: string) => settlementRef(direction, id);
+    // check: só conta quantos já têm baixa (para a tela pedir a segunda confirmação), sem excluir nada
+    if (check) {
+      const owned = await entries(prisma, direction).findMany({ where: { id: { in: ids }, companyId }, select: { id: true } });
+      const settled = await prisma.entrySettlement.findMany({
+        where: direction === 'RECEIVABLE' ? { receivableId: { in: owned.map((e) => e.id) } } : { payableId: { in: owned.map((e) => e.id) } },
+        select: { receivableId: true, payableId: true },
+        distinct: [direction === 'RECEIVABLE' ? 'receivableId' : 'payableId'],
+      });
+      res.json({ total: owned.length, settled: settled.length });
+      return;
+    }
+    const list = await entries(prisma, direction).findMany({
+      where: { id: { in: ids }, companyId },
+      select: { id: true, description: true, installmentNumber: true, installmentTotal: true, settledAmount: true },
+    });
+    const skipped: { description: string; reason: string }[] = [];
+    const accounts = new Set<string>();
+    let deleted = 0;
+    await prisma.$transaction(async (db) => {
+      for (const e of list) {
+        const links = await db.entrySettlement.findMany({
+          where: ref(e.id),
+          include: { transaction: { include: { settlements: { select: { receivableId: true, payableId: true } } } } },
+        });
+        if (links.length && !includeSettled) {
+          skipped.push({ description: displayDescription(e), reason: direction === 'RECEIVABLE' ? 'já recebido' : 'já pago' });
+          continue;
+        }
+        // Linha que quita também outros lançamentos: o estorno tem de ser feito na tela do lançamento
+        if (links.some((l) => l.transaction.settlements.some((o) => (o.receivableId ?? o.payableId) !== e.id))) {
+          skipped.push({ description: displayDescription(e), reason: 'a baixa também quita outros lançamentos; estorne pela tela do lançamento' });
+          continue;
+        }
+        for (const tx of new Map(links.map((l) => [l.transaction.id, l.transaction])).values()) {
+          accounts.add(tx.bankAccountId);
+          if (tx.origin === 'SETTLEMENT' && !tx.fitid) {
+            await db.transaction.delete({ where: { id: tx.id } });
+          } else {
+            await db.entrySettlement.deleteMany({ where: { transactionId: tx.id, ...ref(e.id) } });
+            await db.transaction.update({
+              where: { id: tx.id },
+              data: {
+                origin: tx.importBatchId ? 'OFX_IMPORT' : tx.origin,
+                reconciliationStatus: 'SUGGESTED',
+                reconciledAt: null,
+                reconciledByUserId: null,
+                customDescription: null,
+              },
+            });
+          }
+        }
+        await entries(db, direction).delete({ where: { id: e.id } });
+        deleted++;
+      }
+      for (const id of accounts) await recalculateBalance(db, id);
+    });
+    res.json({ deleted, skipped });
+  });
+
+  /** Modificar em lote (datas, nome, descrição, referência, troca de categoria e valor de uma categoria) */
+  router.post('/bulk-update', async (req, res) => {
+    const companyId = companyIdOf(req);
+    const { ids, category, categoryAmount, ...fields } = bulkUpdateSchema.parse(req.body);
+    if (!Object.keys(fields).length && !category && !categoryAmount) throw new HttpError(400, 'Preencha ao menos um campo para modificar');
+    await assertRefsBelongToCompany(companyId, { contactId: fields.contactId, categoryId: categoryAmount?.categoryId });
+    if (category) {
+      const found = await prisma.category.findMany({ where: { id: { in: [category.from, category.to] }, companyId }, select: { id: true, name: true, type: true, isGroup: true } });
+      const to = found.find((c) => c.id === category.to);
+      const from = found.find((c) => c.id === category.from);
+      if (!to || !from) throw new HttpError(400, 'Categoria inválida');
+      if (to.isGroup) throw new HttpError(400, `"${to.name}" é um subgrupo; escolha uma categoria`);
+      if (to.type !== from.type) throw new HttpError(400, `"${from.name}" e "${to.name}" precisam ser do mesmo tipo (receita ou despesa)`);
+    }
+
+    const list = await entries(prisma, direction).findMany({
+      where: { id: { in: ids }, companyId },
+      include: { splits: { orderBy: { orderIndex: 'asc' } } },
+    });
+    const skipped: { description: string; reason: string }[] = [];
+    let updated = 0;
+    await prisma.$transaction(async (db) => {
+      for (const e of list) {
+        let splits: SplitLine[] | null = e.splits.length ? e.splits.map((l) => ({ categoryId: l.categoryId!, costCenterId: l.costCenterId, amount: D(l.amount) })) : null;
+        let categoryId = e.categoryId;
+        let costCenterId = e.costCenterId;
+        let amount = D(e.amount);
+        let reclassify = false;
+
+        if (category) {
+          if (splits?.some((l) => l.categoryId === category.from)) {
+            splits = splits.map((l) => (l.categoryId === category.from ? { ...l, categoryId: category.to } : l));
+            reclassify = true;
+          } else if (!splits && categoryId === category.from) {
+            categoryId = category.to;
+            reclassify = true;
+          }
+        }
+
+        if (categoryAmount) {
+          const value = D(categoryAmount.amount);
+          const lines = splits?.filter((l) => l.categoryId === categoryAmount.categoryId) ?? [];
+          let reason: string | null = null;
+          if (D(e.settledAmount).gt(0)) reason = `valor não alterado: já ${direction === 'RECEIVABLE' ? 'recebido' : 'pago'}`;
+          else if (splits && lines.length > 1) reason = 'valor não alterado: a categoria aparece em mais de uma linha do rateio';
+          else if (splits && lines.length === 1) {
+            lines[0].amount = lines[0].amount.isNegative() ? value.negated() : value;
+            amount = splits.reduce((s, l) => s.plus(l.amount), D(0));
+            if (!amount.gt(0)) reason = 'valor não alterado: o total do lançamento ficaria zerado ou negativo';
+          } else if (!splits && categoryId === categoryAmount.categoryId) amount = value;
+          else reason = 'valor não alterado: o lançamento não tem essa categoria';
+          if (!reason) {
+            try {
+              assertNonNegativeTotal({ amount, interestFine: e.interestFine, discount: e.discount, cardFee: e.cardFee, otherFees: e.otherFees }, direction);
+            } catch (err) {
+              reason = `valor não alterado: ${(err as Error).message.toLowerCase()}`;
+            }
+          }
+          if (reason) {
+            skipped.push({ description: displayDescription(e), reason });
+            amount = D(e.amount);
+            if (e.splits.length) {
+              // Desfaz só a mudança de valor (mantém a troca de categoria)
+              splits = e.splits.map((l) => ({ categoryId: category && l.categoryId === category.from ? category.to : l.categoryId!, costCenterId: l.costCenterId, amount: D(l.amount) }));
+            }
+          }
+        }
+
+        if (splits) {
+          const main = mainLine(splits);
+          categoryId = main.categoryId;
+          costCenterId = main.costCenterId;
+          await replaceSplits(db, companyId, owner(e.id), splits);
+        }
+        await entries(db, direction).update({ where: { id: e.id }, data: { ...fields, categoryId, costCenterId, amount } });
+        // Baixas já feitas acompanham a classificação (só linhas que quitam exclusivamente este lançamento)
+        if (reclassify || fields.contactId) {
+          const r = settlementRef(direction, e.id);
+          await db.transaction.updateMany({
+            where: { settlements: { some: r, every: r } },
+            data: { ...(reclassify && { categoryId, costCenterId }), ...(fields.contactId && { contactId: fields.contactId }) },
+          });
+        }
+        await recomputeEntry(db, direction, e.id);
+        updated++;
+      }
+    });
+    res.json({ updated, skipped });
   });
 
   /** Baixa em lote (barra "Receber"/"Pagar" da lista) */

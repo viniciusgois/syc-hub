@@ -16,6 +16,7 @@ import {
 import { MoneyInput } from '../common/MoneyInput';
 import { SearchSelect } from '../common/SearchSelect';
 import { ContactField } from './ContactField';
+import { InstallmentTable, Parcel } from './InstallmentTable';
 import { SplitEditor } from '../common/SplitEditor';
 import { useCostCenters } from '../common/useCostCenters';
 import { SplitDraft, draftFromSplits, resolveSplit, signOf, splitError, splitPayload, startSplit } from '../../lib/splits';
@@ -91,6 +92,25 @@ const emptyForm = (): FormState => ({
   scheduledAtBank: false,
   split: null,
 });
+
+/** Parcelas calculadas a partir do agendamento (antes de qualquer edição na tabela) */
+function autoParcels(f: FormState): Parcel[] {
+  const n = f.occurrences;
+  const cents = Math.round(f.amount * 100);
+  const dividing = f.installmentMode === 'TOTAL';
+  const each = dividing ? Math.floor(cents / n) : cents;
+  const first = dividing ? cents - each * (n - 1) : cents; // centavos que sobram ficam na 1ª (igual ao backend)
+  return Array.from({ length: n }, (_, i) => ({
+    amount: (i === 0 ? first : each) / 100,
+    dueDate: occurrenceDate(f.dueDate, f.frequency, i),
+    issueDate: f.issueDate || f.dueDate, // parcelamento: a competência é a mesma em todas
+    description: f.description,
+    documentNumber: f.documentNumber,
+  }));
+}
+
+/** O que, mudando, recalcula a tabela de parcelas */
+const parcelsKey = (f: FormState) => JSON.stringify([f.occurrences, f.frequency, f.installmentMode, f.amount, f.dueDate, f.issueDate, f.description, f.documentNumber]);
 
 const formFrom = (e: EntryDetail): FormState => ({
   ...emptyForm(),
@@ -193,6 +213,8 @@ export const EntryDrawer: React.FC<EntryDrawerProps> = ({ config, mode, entryId,
   const [keepCreating, setKeepCreating] = useState(false);
   const [searchingStatement, setSearchingStatement] = useState(false);
   const [settleForm, setSettleForm] = useState<{ bankAccountId: string; date: string; amount: number } | null>(null);
+  /** Parcelas editadas na tabela (valem enquanto os campos de cima não mudarem) */
+  const [parcelEdits, setParcelEdits] = useState<{ key: string; rows: Parcel[] } | null>(null);
 
   const loadEntry = async (id: string) => {
     try {
@@ -213,6 +235,7 @@ export const EntryDrawer: React.FC<EntryDrawerProps> = ({ config, mode, entryId,
     setEntry(null);
     setSettleForm(null);
     setSearchingStatement(false);
+    setParcelEdits(null);
     const fresh = emptyForm();
     // Agendar: competência e "previsto para" começam iguais ao vencimento (como no Nibo)
     if (mode === 'schedule') Object.assign(fresh, { issueDate: fresh.dueDate, expectedDate: fresh.dueDate });
@@ -260,6 +283,15 @@ export const EntryDrawer: React.FC<EntryDrawerProps> = ({ config, mode, entryId,
   const feeSign = config.direction === 'RECEIVABLE' ? -1 : 1;
   const total = form.amount + (form.detailed ? form.interestFine - form.discount + feeSign * (form.cardFee + form.otherFees) : 0);
   const isInstallment = form.recurring && form.recurrenceType === 'INSTALLMENT';
+  const showParcels = mode === 'schedule' && isInstallment && !!form.dueDate && form.occurrences >= 2 && form.occurrences <= 360;
+  const key = parcelsKey(form);
+  const parcels: Parcel[] = showParcels ? (parcelEdits?.key === key ? parcelEdits.rows : autoParcels(form)) : [];
+  const editParcel = (index: number, field: keyof Parcel, value: string | number) =>
+    setParcelEdits({ key, rows: parcels.map((p, i) => (i === index ? { ...p, [field]: value } : p)) });
+  const parcelsInvalid = parcels.some((p) => p.amount <= 0 || !p.dueDate || !p.issueDate);
+  // Total a pagar/receber: no parcelamento, a soma das parcelas (+ juros/descontos/tarifas da 1ª)
+  const extras = total - form.amount;
+  const shownTotal = showParcels ? parcels.reduce((s, p) => s + Math.round(p.amount * 100), 0) / 100 + extras : total;
   const isEdit = mode === 'edit';
   const locked = isEdit && !!entry && entry.settledAmount > 0; // valores ficam travados após baixa
   const title = mode === 'now' ? `Novo ${config.noun}` : isEdit ? config.editTitle : config.scheduleTitle;
@@ -280,6 +312,7 @@ export const EntryDrawer: React.FC<EntryDrawerProps> = ({ config, mode, entryId,
     if (form.amount <= 0) next.amount = 'Informe o valor';
     if (form.detailed && total < 0) next.discount = config.direction === 'RECEIVABLE' ? 'Desconto e tarifas maiores que o valor' : 'Desconto maior que o valor';
     if (form.recurring && !form.endless && (form.occurrences < 2 || form.occurrences > 360)) next.occurrences = 'Entre 2 e 360';
+    else if (showParcels && parcelsInvalid) next.occurrences = 'Confira as parcelas: valor, vencimento e competência são obrigatórios';
     setErrors(next);
     return Object.keys(next).length === 0;
   };
@@ -333,7 +366,10 @@ export const EntryDrawer: React.FC<EntryDrawerProps> = ({ config, mode, entryId,
               type: form.recurrenceType,
               frequency: form.frequency,
               occurrences: form.endless ? null : form.occurrences,
-              ...(form.recurrenceType === 'INSTALLMENT' && { amountMode: form.installmentMode }),
+              ...(form.recurrenceType === 'INSTALLMENT' && {
+                amountMode: form.installmentMode,
+                installments: parcels.map((p) => ({ ...p, issueDate: p.issueDate || undefined })),
+              }),
             },
           }),
         });
@@ -400,30 +436,6 @@ export const EntryDrawer: React.FC<EntryDrawerProps> = ({ config, mode, entryId,
       return { ...f, dueDate: value, issueDate: follows(f.issueDate) ? value : f.issueDate, expectedDate: follows(f.expectedDate) ? value : f.expectedDate };
     });
     if (errors.dueDate) setErrors((e) => ({ ...e, dueDate: undefined }));
-  };
-
-  /** Resumo do parcelamento (como no Nibo): 1º e último vencimento, valor da parcela e total */
-  const installmentSummary = () => {
-    if (!isInstallment || form.occurrences < 2 || !form.dueDate) return null;
-    const n = form.occurrences;
-    const cents = Math.round(form.amount * 100);
-    const dividing = form.installmentMode === 'TOTAL';
-    const each = dividing ? Math.floor(cents / n) : cents;
-    const first = dividing ? cents - each * (n - 1) : cents;
-    const totalCents = dividing ? cents : cents * n;
-    const lastDue = occurrenceDate(form.dueDate, form.frequency, n - 1);
-    return (
-      <div className="flex flex-wrap items-center gap-x-8 gap-y-1 px-4 py-3 rounded bg-slate-100 text-sm text-slate-800">
-        <span>
-          Vencimento: Primeira {brDate(form.dueDate)} / Última {brDate(lastDue)}
-        </span>
-        <span>
-          Parcela {frequencyLabel(form.frequency).toLowerCase()}: {money(each / 100)}
-          {first !== each && <span className="text-slate-500"> (1ª: {money(first / 100)})</span>}
-        </span>
-        <span>Total parcelado: {money(totalCents / 100)}</span>
-      </div>
-    );
   };
 
   return (
@@ -494,7 +506,7 @@ export const EntryDrawer: React.FC<EntryDrawerProps> = ({ config, mode, entryId,
                 </div>
                 <div className="text-right ml-auto">
                   <p className="text-sm font-medium text-slate-700">{mode === 'now' ? config.totalSettled : config.totalToSettle}</p>
-                  <p className="text-3xl font-medium text-slate-800">{money(total)}</p>
+                  <p className="text-3xl font-medium text-slate-800">{money(shownTotal)}</p>
                   {isEdit && entry && entry.settledAmount > 0 && (
                     <p className="text-xs text-slate-500">
                       Baixado R$ {money(entry.settledAmount)} · em aberto R$ {money(entry.openAmount)}
@@ -739,7 +751,7 @@ export const EntryDrawer: React.FC<EntryDrawerProps> = ({ config, mode, entryId,
                           Serão criados agendamentos para cada parcela e seus valores divididos proporcionalmente entre as categorias.
                         </div>
                       )}
-                      {installmentSummary()}
+                      {showParcels && <InstallmentTable parcels={parcels} onChange={editParcel} showErrors={submitted} />}
                     </div>
                   </Toggle>
                 )}
@@ -886,7 +898,7 @@ export const EntryDrawer: React.FC<EntryDrawerProps> = ({ config, mode, entryId,
         <div className="px-6 h-[76px] flex items-center justify-between gap-6 border-t border-slate-200 shrink-0">
           <div>
             <p className="text-sm font-medium text-slate-700">{mode === 'now' ? config.totalSettled : config.totalToSettle}</p>
-            <p className="text-xl font-medium text-slate-800">{money(total)}</p>
+            <p className="text-xl font-medium text-slate-800">{money(shownTotal)}</p>
           </div>
           <div className="flex items-center gap-6">
             {isEdit && entry && entry.settledAmount === 0 && (

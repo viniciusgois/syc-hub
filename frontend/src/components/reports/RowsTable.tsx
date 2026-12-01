@@ -22,7 +22,10 @@ export const RowsTable: React.FC<{
   onOpen?: (row: ReportRow) => void;
   emptyText?: string;
   defaultSort?: ColumnKey;
-}> = ({ columns, rows, onOpen, emptyText = 'Nenhum lançamento encontrado.', defaultSort }) => {
+  /** Seleção por lançamento (as linhas do rateio de um lançamento são marcadas juntas) */
+  selected?: Set<string>;
+  onSelect?: (entryIds: string[], on: boolean) => void;
+}> = ({ columns, rows, onOpen, emptyText = 'Nenhum lançamento encontrado.', defaultSort, selected, onSelect }) => {
   const [sort, setSort] = useState<{ key: ColumnKey; dir: 1 | -1 } | null>(defaultSort ? { key: defaultSort, dir: 1 } : null);
   const sorted = useMemo(() => {
     if (!sort) return rows;
@@ -34,6 +37,10 @@ export const RowsTable: React.FC<{
     });
   }, [rows, sort]);
 
+  const selecting = !!(selected && onSelect);
+  const entryIds = useMemo(() => [...new Set(rows.flatMap((r) => (r.entry ? [r.entry.id] : [])))], [rows]);
+  const allChecked = selecting && entryIds.length > 0 && entryIds.every((id) => selected!.has(id));
+
   const toggleSort = (key: ColumnKey) => setSort((s) => (s?.key === key ? { key, dir: s.dir === 1 ? -1 : 1 } : { key, dir: 1 }));
 
   return (
@@ -41,6 +48,18 @@ export const RowsTable: React.FC<{
       <table className="w-full text-[13px] text-slate-700">
         <thead className="bg-slate-100 text-slate-700">
           <tr>
+            {selecting && (
+              <th className="w-10 px-3 py-2 align-bottom">
+                <input
+                  type="checkbox"
+                  aria-label="Selecionar todos"
+                  checked={allChecked}
+                  disabled={!entryIds.length}
+                  onChange={(e) => onSelect!(entryIds, e.target.checked)}
+                  className="w-4 h-4 accent-nibo-blue align-middle"
+                />
+              </th>
+            )}
             {columns.map((c) => (
               <th key={c.key} className={`px-2 py-2 font-medium leading-tight align-bottom ${isMoney(c.key) ? 'text-right' : 'text-left'}`} aria-sort={sort?.key === c.key ? (sort.dir === 1 ? 'ascending' : 'descending') : undefined}>
                 <button type="button" onClick={() => toggleSort(c.key)} className={`inline-flex items-center gap-1 hover:text-slate-900 ${isMoney(c.key) ? 'text-right max-w-[110px]' : 'text-left'} ${sort?.key === c.key ? 'text-nibo-blue' : ''}`}>
@@ -54,13 +73,26 @@ export const RowsTable: React.FC<{
         <tbody className="divide-y divide-slate-100">
           {sorted.length === 0 ? (
             <tr>
-              <td colSpan={columns.length} className="px-3 py-10 text-center text-slate-500">
+              <td colSpan={columns.length + (selecting ? 1 : 0)} className="px-3 py-10 text-center text-slate-500">
                 {emptyText}
               </td>
             </tr>
           ) : (
             sorted.map((r, i) => (
-              <tr key={`${r.group}-${i}`} className="hover:bg-slate-50">
+              <tr key={`${r.group}-${i}`} className={r.entry && selected?.has(r.entry.id) ? 'bg-nibo-blueLight/50' : 'hover:bg-slate-50'}>
+                {selecting && (
+                  <td className="px-3 py-2.5">
+                    <input
+                      type="checkbox"
+                      aria-label={`Selecionar ${r.description}`}
+                      checked={!!r.entry && selected!.has(r.entry.id)}
+                      disabled={!r.entry}
+                      title={r.entry ? undefined : 'Movimentação do extrato sem lançamento: edite pela conta'}
+                      onChange={(e) => r.entry && onSelect!([r.entry.id], e.target.checked)}
+                      className="w-4 h-4 accent-nibo-blue align-middle"
+                    />
+                  </td>
+                )}
                 {columns.map((c) => {
                   const text = cellText(r, c.key);
                   if (c.key === 'description' && onOpen && r.entry) {
@@ -92,6 +124,7 @@ export const RowsTable: React.FC<{
         {sorted.length > 0 && (
           <tfoot className="bg-slate-100 font-medium text-slate-800">
             <tr>
+              {selecting && <td />}
               {columns.map((c, i) => {
                 const v = c.key === 'value' ? rows.reduce((s, r) => s + r.value, 0) : c.key === 'groupTotal' ? groupTotalOf(rows) : null;
                 return (
