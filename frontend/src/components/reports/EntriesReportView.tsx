@@ -10,7 +10,8 @@ import { SearchSelect } from '../common/SearchSelect';
 import { useCostCenters } from '../common/useCostCenters';
 import { EntryDrawer } from '../entries/EntryDrawer';
 import { BulkActions } from '../entries/BulkActions';
-import { RowsTable } from './RowsTable';
+import { StatementLineDialog } from '../accounts/StatementLineDialog';
+import { RowsTable, rowKeys, splitKeys } from './RowsTable';
 import { ExportMenu } from './ExportMenu';
 import { Column, exportRows, exportRowsPdf } from './reportTable';
 
@@ -51,6 +52,7 @@ export const EntriesReportView: React.FC<{ config: EntriesReportConfig }> = ({ c
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [opened, setOpened] = useState<ReportRow['entry']>(null);
+  const [openedLine, setOpenedLine] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const requestRef = useRef(0);
   const settled = config.state === 'settled';
@@ -68,7 +70,7 @@ export const EntriesReportView: React.FC<{ config: EntriesReportConfig }> = ({ c
       if (ticket === requestRef.current) {
         setRows(data.rows);
         // Mantém selecionados só os lançamentos que continuam na lista
-        setSelected((sel) => new Set(data.rows.flatMap((r) => (r.entry && sel.has(r.entry.id) ? [r.entry.id] : []))));
+        setSelected((sel) => new Set(rowKeys(data.rows).filter((k) => sel.has(k))));
       }
     } catch (err) {
       if (ticket === requestRef.current) {
@@ -123,6 +125,7 @@ export const EntriesReportView: React.FC<{ config: EntriesReportConfig }> = ({ c
     filters.search && `Busca: "${filters.search}"`,
     (filters.min || filters.max) && `Valor: ${filters.min || '0'} a ${filters.max || 'sem limite'}`,
   ].filter((v): v is string => !!v);
+  const { entryIds, lineIds } = splitKeys(selected);
   const apply = () => setFilters(draft);
   const set = <K extends keyof Filters>(k: K, v: Filters[K]) => setDraft((d) => ({ ...d, [k]: v }));
   const br = (v: string) => v.split('-').reverse().join('/');
@@ -273,7 +276,8 @@ export const EntriesReportView: React.FC<{ config: EntriesReportConfig }> = ({ c
         <RowsTable
           columns={columns}
           rows={rows}
-          onOpen={(r) => setOpened(r.entry)}
+          onOpen={(r) => (r.entry ? setOpened(r.entry) : setOpenedLine(r.transactionId))}
+          openLines
           defaultSort={settled ? 'paidAt' : 'dueDate'}
           emptyText={settled ? 'Nada realizado no período.' : 'Nenhuma conta em aberto no período.'}
           selected={selected}
@@ -287,8 +291,17 @@ export const EntriesReportView: React.FC<{ config: EntriesReportConfig }> = ({ c
         />
       )}
 
-      <BulkActions direction={direction} ids={[...selected]} onClear={() => setSelected(new Set())} onDone={load} />
+      <BulkActions direction={direction} ids={entryIds} lineIds={lineIds} onClear={() => setSelected(new Set())} onDone={load} />
 
+      {openedLine && (
+        <StatementLineDialog
+          transactionId={openedLine}
+          onClose={() => {
+            setOpenedLine(null);
+            load();
+          }}
+        />
+      )}
       {opened && (
         <EntryDrawer config={ENTRY_CONFIG[opened.direction]} mode="edit" entryId={opened.id} isOpen onClose={() => setOpened(null)} onChanged={load} />
       )}

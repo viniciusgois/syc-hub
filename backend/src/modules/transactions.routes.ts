@@ -5,6 +5,7 @@ import { prisma } from '../lib/prisma.js';
 import { HttpError, companyIdOf, idParam, notFound, pagination } from '../lib/http.js';
 import { currentUser, userIdOf } from '../middleware/currentUser.js';
 import { assertRefsBelongToCompany } from '../services/ownership.js';
+import { BULK_TX, applyBulkChange, assertBulkChange, bulkClassification } from '../services/bulk.js';
 import { recalculateBalance, recalculateBalances } from '../services/balance.js';
 import { type Entry, displayDescription, entries, linkedEntries, matchTransaction, recomputeEntry } from '../services/entries.js';
 import { entryCandidates, suggestEntryMatches } from '../services/matching.js';
@@ -324,6 +325,68 @@ transactionsRouter.post('/:id/unreconcile', async (req, res) => {
     return result;
   });
   res.json(updated);
+});
+
+/** Linhas do extrato categorizadas direto (sem conta a pagar/receber vinculada, sem transferência) */
+const directLine = { isTransfer: false, settlements: { none: {} } } satisfies Prisma.TransactionWhereInput;
+const bulkIds = z.array(z.uuid()).min(1, 'Selecione ao menos um lançamento').max(500);
+
+/** Modificar em lote nos relatórios: nome, descrição, categoria e centro de custo (data e valor são do banco) */
+transactionsRouter.post('/bulk-update', async (req, res) => {
+  const companyId = companyIdOf(req);
+  const { ids, contactId, description, category, costCenter } = z
+    .object({ ids: bulkIds, contactId: z.uuid().optional(), description: z.string().trim().min(1).max(500).optional(), ...bulkClassification })
+    .parse(req.body);
+  if (!contactId && !description && !category && !costCenter) throw new HttpError(400, 'Preencha ao menos um campo para modificar');
+  await assertRefsBelongToCompany(companyId, { contactId });
+  await assertBulkChange(companyId, { category, costCenter });
+
+  const list = await prisma.transaction.findMany({
+    where: { id: { in: ids }, companyId, ...directLine },
+    select: { id: true, description: true, customDescription: true, categoryId: true, costCenterId: true, splits: { orderBy: { orderIndex: 'asc' } } },
+  });
+  const skipped: { description: string; reason: string }[] = [];
+  let updated = 0;
+  await prisma.$transaction(async (db) => {
+    for (const t of list) {
+      const next = applyBulkChange(
+        { categoryId: t.categoryId, costCenterId: t.costCenterId, splits: t.splits.length ? t.splits.map((l) => ({ categoryId: l.categoryId!, costCenterId: l.costCenterId, amount: l.amount })) : null },
+        { category, costCenter },
+      );
+      if (next.reason) skipped.push({ description: t.customDescription || t.description, reason: next.reason });
+      if (!contactId && !description && !next.changed) continue;
+      if (next.changed && next.splits) await replaceSplits(db, companyId, { transactionId: t.id }, next.splits);
+      await db.transaction.update({
+        where: { id: t.id },
+        data: {
+          ...(contactId && { contactId }),
+          ...(description && { customDescription: description }),
+          ...(next.changed && { categoryId: next.categoryId, costCenterId: next.costCenterId }),
+        },
+      });
+      updated++;
+    }
+  }, BULK_TX);
+  res.json({ updated, skipped });
+});
+
+/** "Excluir" em lote nos relatórios: a linha do banco não se apaga, volta para a Conciliação como pendente */
+transactionsRouter.post('/bulk-unreconcile', async (req, res) => {
+  const companyId = companyIdOf(req);
+  const { ids } = z.object({ ids: bulkIds }).parse(req.body);
+  const targets = await prisma.transaction.findMany({
+    where: { id: { in: ids }, companyId, ...directLine, reconciliationStatus: 'RECONCILED', origin: { not: 'SETTLEMENT' } },
+    select: { id: true, bankAccountId: true },
+  });
+  const { count } = await prisma.$transaction(async (db) => {
+    const result = await db.transaction.updateMany({
+      where: { id: { in: targets.map((t) => t.id) } },
+      data: { reconciliationStatus: 'PENDING', reconciledAt: null, reconciledByUserId: null },
+    });
+    await recalculateBalances(db, targets.map((t) => t.bankAccountId));
+    return result;
+  }, BULK_TX);
+  res.json({ returned: count });
 });
 
 const matchSchema = z.object({

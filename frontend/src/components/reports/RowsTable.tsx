@@ -12,6 +12,15 @@ const TEXT_WIDTH: Partial<Record<ColumnKey, string>> = {
   bankAccountName: 'max-w-[115px]',
 };
 
+/** Chave de seleção: o lançamento, ou a linha do extrato categorizada direto (`t:` + id) */
+const LINE = 't:';
+const rowKey = (r: ReportRow) => r.entry?.id ?? (r.transactionId ? LINE + r.transactionId : null);
+export const splitKeys = (keys: Iterable<string>) => {
+  const all = [...keys];
+  return { entryIds: all.filter((k) => !k.startsWith(LINE)), lineIds: all.filter((k) => k.startsWith(LINE)).map((k) => k.slice(LINE.length)) };
+};
+export const rowKeys = (rows: ReportRow[]) => [...new Set(rows.flatMap((r) => rowKey(r) ?? []))];
+
 /**
  * Tabela dos relatórios: colunas ordenáveis, valores no padrão contábil e linha de total.
  * `onOpen` torna a descrição um link (abre o lançamento).
@@ -20,12 +29,14 @@ export const RowsTable: React.FC<{
   columns: Column[];
   rows: ReportRow[];
   onOpen?: (row: ReportRow) => void;
+  /** A descrição das linhas do extrato (sem lançamento) também abre */
+  openLines?: boolean;
   emptyText?: string;
   defaultSort?: ColumnKey;
   /** Seleção por lançamento (as linhas do rateio de um lançamento são marcadas juntas) */
   selected?: Set<string>;
-  onSelect?: (entryIds: string[], on: boolean) => void;
-}> = ({ columns, rows, onOpen, emptyText = 'Nenhum lançamento encontrado.', defaultSort, selected, onSelect }) => {
+  onSelect?: (keys: string[], on: boolean) => void;
+}> = ({ columns, rows, onOpen, openLines, emptyText = 'Nenhum lançamento encontrado.', defaultSort, selected, onSelect }) => {
   const [sort, setSort] = useState<{ key: ColumnKey; dir: 1 | -1 } | null>(defaultSort ? { key: defaultSort, dir: 1 } : null);
   const sorted = useMemo(() => {
     if (!sort) return rows;
@@ -38,8 +49,8 @@ export const RowsTable: React.FC<{
   }, [rows, sort]);
 
   const selecting = !!(selected && onSelect);
-  const entryIds = useMemo(() => [...new Set(rows.flatMap((r) => (r.entry ? [r.entry.id] : [])))], [rows]);
-  const allChecked = selecting && entryIds.length > 0 && entryIds.every((id) => selected!.has(id));
+  const keys = useMemo(() => rowKeys(rows), [rows]);
+  const allChecked = selecting && keys.length > 0 && keys.every((id) => selected!.has(id));
 
   const toggleSort = (key: ColumnKey) => setSort((s) => (s?.key === key ? { key, dir: s.dir === 1 ? -1 : 1 } : { key, dir: 1 }));
 
@@ -54,8 +65,8 @@ export const RowsTable: React.FC<{
                   type="checkbox"
                   aria-label="Selecionar todos"
                   checked={allChecked}
-                  disabled={!entryIds.length}
-                  onChange={(e) => onSelect!(entryIds, e.target.checked)}
+                  disabled={!keys.length}
+                  onChange={(e) => onSelect!(keys, e.target.checked)}
                   className="w-4 h-4 accent-nibo-blue align-middle"
                 />
               </th>
@@ -78,24 +89,26 @@ export const RowsTable: React.FC<{
               </td>
             </tr>
           ) : (
-            sorted.map((r, i) => (
-              <tr key={`${r.group}-${i}`} className={r.entry && selected?.has(r.entry.id) ? 'bg-nibo-blueLight/50' : 'hover:bg-slate-50'}>
+            sorted.map((r, i) => {
+              const key = rowKey(r);
+              const checked = !!key && !!selected?.has(key);
+              return (
+              <tr key={`${r.group}-${i}`} className={checked ? 'bg-nibo-blueLight/50' : 'hover:bg-slate-50'}>
                 {selecting && (
                   <td className="px-3 py-2.5">
                     <input
                       type="checkbox"
                       aria-label={`Selecionar ${r.description}`}
-                      checked={!!r.entry && selected!.has(r.entry.id)}
-                      disabled={!r.entry}
-                      title={r.entry ? undefined : 'Movimentação do extrato sem lançamento: edite pela conta'}
-                      onChange={(e) => r.entry && onSelect!([r.entry.id], e.target.checked)}
+                      checked={checked}
+                      disabled={!key}
+                      onChange={(e) => key && onSelect!([key], e.target.checked)}
                       className="w-4 h-4 accent-nibo-blue align-middle"
                     />
                   </td>
                 )}
                 {columns.map((c) => {
                   const text = cellText(r, c.key);
-                  if (c.key === 'description' && onOpen && r.entry) {
+                  if (c.key === 'description' && onOpen && (r.entry || (openLines && r.transactionId))) {
                     return (
                       <td key={c.key} className="px-2 py-2.5">
                         <button type="button" onClick={() => onOpen(r)} className={`block text-nibo-blue hover:underline text-left truncate ${TEXT_WIDTH.description}`} title={text}>
@@ -118,7 +131,8 @@ export const RowsTable: React.FC<{
                   );
                 })}
               </tr>
-            ))
+              );
+            })
           )}
         </tbody>
         {sorted.length > 0 && (

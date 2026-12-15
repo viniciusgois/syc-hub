@@ -6,6 +6,7 @@ import { HttpError, companyIdOf, idParam, notFound } from '../lib/http.js';
 import { currentUser, userIdOf } from '../middleware/currentUser.js';
 import { assertRefsBelongToCompany } from '../services/ownership.js';
 import { recalculateBalance } from '../services/balance.js';
+import { BULK_TX, applyBulkChange, assertBulkChange, bulkClassification } from '../services/bulk.js';
 import { statementCandidates } from '../services/matching.js';
 import { type SplitLine, mainLine, replaceSplits, resolveSplits, scaleSplits, splitInclude, splitsSchema } from '../services/splits.js';
 import {
@@ -123,23 +124,18 @@ function assertNonNegativeTotal(v: { amount: Prisma.Decimal.Value; interestFine?
 const updateSchema = z.object({ ...entryFields, isStarred: z.boolean() }).partial();
 
 /** Modificar em lote: só os campos informados mudam */
-const bulkUpdateSchema = z
-  .object({
-    ids: z.array(z.uuid()).min(1, 'Selecione ao menos um lançamento').max(500),
-    dueDate: isoDate.optional(),
-    issueDate: isoDate.optional(),
-    expectedDate: isoDate.optional(),
-    contactId: z.uuid().optional(),
-    description: z.string().trim().min(1).max(500).optional(),
-    documentNumber: z.string().trim().min(1).max(100).optional(),
-    // Troca a categoria "de" pela "para" (inclusive nas linhas do rateio)
-    category: z.object({ from: z.uuid(), to: z.uuid() }).optional(),
-    // Novo valor da categoria nos lançamentos que a têm (sem baixa)
-    categoryAmount: z.object({ categoryId: z.uuid(), amount: money.refine((v) => v > 0, 'Informe o valor') }).optional(),
-  })
-  .superRefine((v, ctx) => {
-    if (v.category && v.category.from === v.category.to) ctx.addIssue({ code: 'custom', message: 'Escolha categorias diferentes', path: ['category'] });
-  });
+const bulkUpdateSchema = z.object({
+  ids: z.array(z.uuid()).min(1, 'Selecione ao menos um lançamento').max(500),
+  dueDate: isoDate.optional(),
+  issueDate: isoDate.optional(),
+  expectedDate: isoDate.optional(),
+  contactId: z.uuid().optional(),
+  description: z.string().trim().min(1).max(500).optional(),
+  documentNumber: z.string().trim().min(1).max(100).optional(),
+  ...bulkClassification,
+  // Novo valor da categoria nos lançamentos que a têm (sem baixa)
+  categoryAmount: z.object({ categoryId: z.uuid(), amount: money.refine((v) => v > 0, 'Informe o valor') }).optional(),
+});
 
 const listQuery = z.object({
   status: z.enum(['open', 'settled', 'lost', 'all']).default('open'),
@@ -523,24 +519,18 @@ export function entriesRouter(direction: EntryDirection) {
         deleted++;
       }
       for (const id of accounts) await recalculateBalance(db, id);
-    });
+    }, BULK_TX);
     res.json({ deleted, skipped });
   });
 
   /** Modificar em lote (datas, nome, descrição, referência, troca de categoria e valor de uma categoria) */
   router.post('/bulk-update', async (req, res) => {
     const companyId = companyIdOf(req);
-    const { ids, category, categoryAmount, ...fields } = bulkUpdateSchema.parse(req.body);
-    if (!Object.keys(fields).length && !category && !categoryAmount) throw new HttpError(400, 'Preencha ao menos um campo para modificar');
+    const { ids, category, costCenter, categoryAmount, ...fields } = bulkUpdateSchema.parse(req.body);
+    const hasFields = Object.keys(fields).length > 0;
+    if (!hasFields && !category && !costCenter && !categoryAmount) throw new HttpError(400, 'Preencha ao menos um campo para modificar');
     await assertRefsBelongToCompany(companyId, { contactId: fields.contactId, categoryId: categoryAmount?.categoryId });
-    if (category) {
-      const found = await prisma.category.findMany({ where: { id: { in: [category.from, category.to] }, companyId }, select: { id: true, name: true, type: true, isGroup: true } });
-      const to = found.find((c) => c.id === category.to);
-      const from = found.find((c) => c.id === category.from);
-      if (!to || !from) throw new HttpError(400, 'Categoria inválida');
-      if (to.isGroup) throw new HttpError(400, `"${to.name}" é um subgrupo; escolha uma categoria`);
-      if (to.type !== from.type) throw new HttpError(400, `"${from.name}" e "${to.name}" precisam ser do mesmo tipo (receita ou despesa)`);
-    }
+    await assertBulkChange(companyId, { category, costCenter });
 
     const list = await entries(prisma, direction).findMany({
       where: { id: { in: ids }, companyId },
@@ -550,24 +540,22 @@ export function entriesRouter(direction: EntryDirection) {
     let updated = 0;
     await prisma.$transaction(async (db) => {
       for (const e of list) {
-        let splits: SplitLine[] | null = e.splits.length ? e.splits.map((l) => ({ categoryId: l.categoryId!, costCenterId: l.costCenterId, amount: D(l.amount) })) : null;
-        let categoryId = e.categoryId;
-        let costCenterId = e.costCenterId;
+        const next = applyBulkChange(
+          {
+            categoryId: e.categoryId,
+            costCenterId: e.costCenterId,
+            splits: e.splits.length ? e.splits.map((l) => ({ categoryId: l.categoryId!, costCenterId: l.costCenterId, amount: D(l.amount) })) : null,
+          },
+          { category, costCenter },
+        );
+        if (next.reason) skipped.push({ description: displayDescription(e), reason: next.reason });
+        let { splits, categoryId, costCenterId } = next;
+        const reclassify = next.changed;
         let amount = D(e.amount);
-        let reclassify = false;
-
-        if (category) {
-          if (splits?.some((l) => l.categoryId === category.from)) {
-            splits = splits.map((l) => (l.categoryId === category.from ? { ...l, categoryId: category.to } : l));
-            reclassify = true;
-          } else if (!splits && categoryId === category.from) {
-            categoryId = category.to;
-            reclassify = true;
-          }
-        }
 
         if (categoryAmount) {
           const value = D(categoryAmount.amount);
+          const before = splits?.map((l) => ({ ...l })) ?? null;
           const lines = splits?.filter((l) => l.categoryId === categoryAmount.categoryId) ?? [];
           let reason: string | null = null;
           if (D(e.settledAmount).gt(0)) reason = `valor não alterado: já ${direction === 'RECEIVABLE' ? 'recebido' : 'pago'}`;
@@ -588,13 +576,12 @@ export function entriesRouter(direction: EntryDirection) {
           if (reason) {
             skipped.push({ description: displayDescription(e), reason });
             amount = D(e.amount);
-            if (e.splits.length) {
-              // Desfaz só a mudança de valor (mantém a troca de categoria)
-              splits = e.splits.map((l) => ({ categoryId: category && l.categoryId === category.from ? category.to : l.categoryId!, costCenterId: l.costCenterId, amount: D(l.amount) }));
-            }
+            splits = before; // desfaz só a mudança de valor (mantém as trocas de categoria e centro de custo)
           }
         }
 
+        // Nada a mudar neste lançamento (ex.: não tem a categoria "de")
+        if (!hasFields && !reclassify && amount.eq(e.amount)) continue;
         if (splits) {
           const main = mainLine(splits);
           categoryId = main.categoryId;
@@ -613,7 +600,7 @@ export function entriesRouter(direction: EntryDirection) {
         await recomputeEntry(db, direction, e.id);
         updated++;
       }
-    });
+    }, BULK_TX);
     res.json({ updated, skipped });
   });
 
