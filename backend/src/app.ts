@@ -22,6 +22,7 @@ import { lookupRouter } from './modules/lookup.routes.js';
 import { entriesRouter } from './modules/entries.routes.js';
 import { recurrencesRouter } from './modules/recurrences.routes.js';
 import { companyAdminRouter } from './modules/companyAdmin.routes.js';
+import { helpRouter } from './modules/help.routes.js';
 import { niboImportsRouter } from './modules/niboImports.routes.js';
 
 export function createApp() {
@@ -81,6 +82,7 @@ export function createApp() {
 
   app.use('/api/auth', authRouter);
   app.use('/api/lookup', authenticate, lookupRouter);
+  app.use('/api/help', authenticate, helpRouter); // Ajuda com IA: todos os papéis
   app.use('/api/companies', authenticate, companiesRouter);
   app.use('/api/companies/:companyId', authenticate, scoped);
 

@@ -6,6 +6,7 @@ import { AccessPage } from './components/auth/AccessPage';
 import { ROLE_LABEL } from './lib/roles';
 import { isSettingsModule } from './lib/settings';
 import { CompanyProvider, useCompany } from './context/CompanyContext';
+import { HelpPanel } from './components/help/HelpPanel';
 import { Sidebar } from './components/layout/Sidebar';
 import { Header } from './components/layout/Header';
 import { SubHeader } from './components/layout/SubHeader';
@@ -49,6 +50,7 @@ const MainLayout: React.FC = () => {
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
   const [uploadTargetAccountId, setUploadTargetAccountId] = useState<string | undefined>(undefined);
   const [isNewAccountOpen, setIsNewAccountOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
 
   const [uploadKind, setUploadKind] = useState<ImportKind | undefined>(undefined);
   const handleOpenUpload = (accountId?: string, kind?: ImportKind) => {
@@ -134,11 +136,14 @@ const MainLayout: React.FC = () => {
 
   return (
     <div className="flex h-screen w-full bg-[#f4f6f9] text-slate-800 overflow-hidden font-sans print:block print:h-auto print:overflow-visible print:bg-white">
+      {/* Com a Ajuda aberta, o transform prende janelas e gavetas (position: fixed) a esta área:
+          elas abrem ao lado do painel, e dá para ler os passos enquanto se preenche */}
+      <div className={`flex flex-1 min-w-0 h-screen print:block print:h-auto ${helpOpen ? 'md:[transform:translateZ(0)] print:[transform:none]' : ''}`}>
       {/* 1. Sidebar de 2 Níveis Nibo (Trilho Navy + Menu Branco) */}
-      <Sidebar />
+      <Sidebar helpOpen={helpOpen} onToggleHelp={() => setHelpOpen((v) => !v)} />
 
       {/* 2. Área Principal de Conteúdo */}
-      <div className="flex flex-col flex-1 h-screen overflow-hidden print:block print:h-auto print:overflow-visible">
+      <div className="flex flex-col flex-1 min-w-0 h-screen overflow-hidden print:block print:h-auto print:overflow-visible">
         {/* Header Superior com Seletor Global de Empresas (SYC Empresas ocupa a tela inteira) */}
         {!companiesPage && <Header />}
 
@@ -182,6 +187,10 @@ const MainLayout: React.FC = () => {
 
       {/* Gaveta lateral de cadastro de conta (Nibo: "Nova conta") */}
       <NewAccountDrawer isOpen={isNewAccountOpen} onClose={() => setIsNewAccountOpen(false)} />
+      </div>
+
+      {/* Ajuda com IA */}
+      <HelpPanel open={helpOpen} onClose={() => setHelpOpen(false)} />
     </div>
   );
 };

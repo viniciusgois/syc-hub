@@ -130,12 +130,13 @@ model User {
   updatedAt    DateTime  @updatedAt
 
   memberships   CompanyUser[]
-  importBatches ImportBatch[] @relation("BatchImporter")
-  reconciledTx  Transaction[] @relation("TransactionReconciler")
+  importBatches ImportBatch[]  @relation("BatchImporter")
+  reconciledTx  Transaction[]  @relation("TransactionReconciler")
   contactNotes  ContactNote[]
   sessions      Session[]
-  tokens        UserToken[]   @relation("TokenOwner")
-  issuedTokens  UserToken[]   @relation("TokenIssuer")
+  tokens        UserToken[]    @relation("TokenOwner")
+  issuedTokens  UserToken[]    @relation("TokenIssuer")
+  helpQuestions HelpQuestion[]
 
   @@map("users")
 }
@@ -195,6 +196,7 @@ model Company {
   entrySettlements EntrySettlement[]
   entrySplits      EntrySplit[]
   dataImports      DataImport[]
+  helpQuestions    HelpQuestion[]
 
   @@index([status])
   @@index([tradeName])
@@ -796,4 +798,30 @@ model EntrySplit {
   @@index([recurrenceId])
   @@index([companyId, categoryId])
   @@map("entry_splits")
+}
+
+// ----------------------------------------------------------------------------
+// AJUDA COM IA
+// ----------------------------------------------------------------------------
+
+/// Pergunta feita na Ajuda e a resposta da IA (a equipe SYC lê para melhorar o manual)
+model HelpQuestion {
+  id             String   @id @default(uuid())
+  conversationId String
+  userId         String?
+  companyId      String?
+  screen         String? // tela em que o usuário estava
+  question       String
+  answer         String
+  answered       Boolean // false = a resposta não está no manual
+  inputTokens    Int      @default(0)
+  outputTokens   Int      @default(0)
+  createdAt      DateTime @default(now())
+
+  user    User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  company Company? @relation(fields: [companyId], references: [id], onDelete: SetNull)
+
+  @@index([userId, createdAt])
+  @@index([createdAt])
+  @@map("help_questions")
 }

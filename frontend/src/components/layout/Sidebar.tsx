@@ -27,7 +27,7 @@ import {
   CheckSquare,
 } from 'lucide-react';
 
-export const Sidebar: React.FC = () => {
+export const Sidebar: React.FC<{ helpOpen: boolean; onToggleHelp: () => void }> = ({ helpOpen, onToggleHelp }) => {
   const { activeModule, setActiveModule, can } = useCompany();
   const [isPinned, setIsPinned] = useState(true);
 
@@ -156,9 +156,11 @@ export const Sidebar: React.FC = () => {
           </button>
 
           <button
-            onClick={() => alert('Central de Ajuda e Suporte ao Contador / BPO')}
-            className="flex flex-col items-center justify-center text-slate-400 hover:text-white group transition-colors"
-            title="Central de Ajuda"
+            type="button"
+            onClick={onToggleHelp}
+            aria-expanded={helpOpen}
+            className={`flex flex-col items-center justify-center hover:text-white group transition-colors ${helpOpen ? 'text-white' : 'text-slate-400'}`}
+            title="Ajuda: pergunte como fazer"
           >
             <HelpCircle className="w-4 h-4 group-hover:scale-110 transition-transform" />
             <span className="text-[9px] font-medium tracking-tight mt-0.5 text-slate-400 group-hover:text-white">
