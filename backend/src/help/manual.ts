@@ -107,6 +107,9 @@ B) Parar a recorrência (excluir as próximas):
 - Numa recorrência sem data de término, não exclua as ocorrências uma a uma para pará-la: o sistema pode criá-las de novo. Use Encerrar.
 - Encerrar não tem botão de desfazer.
 
+### 4.5.1 Abrir um lançamento pela tela Recorrências
+Em Recebimentos (ou Pagamentos) › Recorrências, clique na descrição: abre a próxima parcela ou ocorrência em aberto (ou a última, se todas já foram quitadas). Para abrir as outras, use Receber/Pagar e busque pela descrição.
+
 ### 4.6 Mudar o valor ou os dados de uma recorrência
 - Abrir e alterar uma ocorrência muda só aquela.
 - Para mudar várias já criadas: selecione-as em Receber/Pagar e use Editar em lote (item 4.10). O valor muda em "Alterar valor de uma categoria": escolha a categoria do lançamento e o novo valor.

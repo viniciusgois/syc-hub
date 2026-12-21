@@ -4,6 +4,7 @@ import { useCompany } from '../../context/CompanyContext';
 import { api, errorMessage } from '../../lib/api';
 import { EntryConfig, FREQUENCIES, brDate, contactOptions, frequencyLabel, money } from '../../lib/entries';
 import { SearchSelect } from '../common/SearchSelect';
+import { EntryDrawer } from './EntryDrawer';
 
 interface RecurrenceRow {
   id: string;
@@ -16,6 +17,8 @@ interface RecurrenceRow {
   occurrences: number | null;
   status: 'ACTIVE' | 'ENDED';
   nextDueDate: string | null;
+  /** Lançamento que a descrição abre: o próximo em aberto ou o último */
+  entryId: string | null;
   contact: { id: string; name: string } | null;
   category: { id: string; name: string } | null;
   progress: { paid: number; generated: number; total: number | null };
@@ -40,6 +43,7 @@ export const RecurrencesView: React.FC<{ config: EntryConfig }> = ({ config }) =
   const [rows, setRows] = useState<RecurrenceRow[] | null>(null);
   const [total, setTotal] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [openedId, setOpenedId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     const params = new URLSearchParams({ direction: config.direction });
@@ -172,7 +176,18 @@ export const RecurrencesView: React.FC<{ config: EntryConfig }> = ({ config }) =
               <tr key={r.id} className={`border-b border-slate-100 ${r.status === 'ENDED' ? 'text-slate-400' : ''}`}>
                 <td className="px-5 py-2.5">{r.contact?.name ?? '-'}</td>
                 <td className="px-3 py-2.5">
-                  {r.description}
+                  {r.entryId ? (
+                    <button
+                      type="button"
+                      onClick={() => setOpenedId(r.entryId)}
+                      title={r.nextDueDate ? `Abrir o próximo em aberto (${brDate(r.nextDueDate)})` : 'Abrir o lançamento'}
+                      className="text-nibo-blue hover:underline text-left"
+                    >
+                      {r.description || r.category?.name || 'Sem descrição'}
+                    </button>
+                  ) : (
+                    r.description || r.category?.name || 'Sem descrição'
+                  )}
                   {r.status === 'ENDED' && <span className="ml-2 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-200 text-slate-600">ENCERRADA</span>}
                 </td>
                 <td className="px-3 py-2.5 whitespace-nowrap">
@@ -205,6 +220,8 @@ export const RecurrencesView: React.FC<{ config: EntryConfig }> = ({ config }) =
           </tfoot>
         </table>
       </div>
+
+      <EntryDrawer config={config} mode="edit" entryId={openedId} isOpen={!!openedId} onClose={() => setOpenedId(null)} onChanged={load} />
     </div>
   );
 };
